@@ -314,12 +314,11 @@ class BaseReader:
             # For kafka this is just a simple pass - nothing happens
             self._process_network_layer(packet_data, index_ess, self._ip_tuples_raw)
 
-            instr_id       = np.int64(hdr['instr_id'])
-            pulse_t        = np.int64(hdr['pulse_time'])
-            prev_pt        = np.int64(hdr['prev_pulse_time'])
-            ess_length     = np.int64(hdr['ess_length'])
-            data_start_idx = np.int64(hdr['data_start_idx'])
-
+            instr_id       = hdr['instr_id']
+            pulse_t        = hdr['pulse_time']
+            prev_pt        = hdr['prev_pulse_time']
+            ess_length     = hdr['ess_length']
+            data_start_idx = hdr['data_start_idx']
             # ------------------------------------------------------------------
             # 4. Instrument registry lookup
             # ------------------------------------------------------------------
