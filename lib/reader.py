@@ -12,10 +12,9 @@ captures, managing container preallocation and core processing threads.
 import os
 import sys
 import time
-import ipaddress
+import struct
  
 import numpy as np
-import pcapng as pg  # python-pcapng
 
 # =============================================================================
 # RUNTIME PATH BOOTSTRAP (Ensures absolute imports always work)
@@ -272,20 +271,101 @@ class BaseReader:
 
         self._steps_for_progress = max(1, int(self._counter_candidate_packets / 5) + 1)
 
-        for packet_data, packet_length in self._fetch_packets():
+        timing_sections = (
+            'Packet fetch (scanner and block extraction)',
+            'ESS cookie location',
+            'Cookie position and ICMP filtering',
+            'Common header and network metadata',
+            'Instrument registry lookup',
+            'Payload checks and empty-packet handling',
+            'Payload validation and readout counting',
+            'Destination selection',
+            'Container write and decoding',
+            'Heartbeat and progress reporting',
+        )
+        timing_totals = {section: 0.0 for section in timing_sections}
+        current_timing_section: str | None = None
+        section_start = 0.0
 
+        common_header_subsections = (
+            'ESS header extraction',
+            'Firmware telemetry append',
+            'Network metadata processing',
+        )
+        common_header_timings = {
+            subsection: 0.0 for subsection in common_header_subsections
+        }
+        current_common_header_subsection: str | None = None
+        common_header_subsection_start = 0.0
+
+        def _start_timing_section(section):
+            nonlocal current_timing_section, section_start
+            now = time.perf_counter()
+            if current_timing_section is not None:
+                timing_totals[current_timing_section] += now - section_start
+            current_timing_section = section
+            section_start = now
+
+        def _finish_timing_section():
+            nonlocal current_timing_section, section_start
+            if current_timing_section is not None:
+                timing_totals[current_timing_section] += (
+                    time.perf_counter() - section_start
+                )
+                current_timing_section = None
+
+        def _timed_packets():
+            packet_iterator = iter(self._fetch_packets())
+            while True:
+                fetch_start = time.perf_counter()
+                try:
+                    packet = next(packet_iterator)
+                except StopIteration:
+                    timing_totals['Packet fetch (scanner and block extraction)'] += (
+                        time.perf_counter() - fetch_start
+                    )
+                    return
+                timing_totals['Packet fetch (scanner and block extraction)'] += (
+                    time.perf_counter() - fetch_start
+                )
+                yield packet
+
+        def _start_common_header_subsection(subsection):
+            nonlocal current_common_header_subsection, common_header_subsection_start
+            now = time.perf_counter()
+            if current_common_header_subsection is not None:
+                common_header_timings[current_common_header_subsection] += (
+                    now - common_header_subsection_start
+                )
+            current_common_header_subsection = subsection
+            common_header_subsection_start = now
+
+        def _finish_common_header_subsection():
+            nonlocal current_common_header_subsection
+            if current_common_header_subsection is not None:
+                common_header_timings[current_common_header_subsection] += (
+                    time.perf_counter() - common_header_subsection_start
+                )
+                current_common_header_subsection = None
+
+        for packet_data, packet_length in _timed_packets():
+            _start_timing_section('ESS cookie location')
+            # print(f'Processing packet of length {packet_length}')
+            # continue
             # ------------------------------------------------------------------
             # 1. ESS cookie location
             # ------------------------------------------------------------------
             index_ess = self.locate_ess_cookie(packet_data)
             if index_ess == -1:
                 self._counter_non_ess_packets += 1
+                _finish_timing_section()
                 continue
 
             self._counter_valid_ess_packets += 1
             if self._counter_valid_ess_packets == 1:
                 print('loading ... [0%]', end=' ')
 
+            _start_timing_section('Cookie position and ICMP filtering')
             # ------------------------------------------------------------------
             # 2. Cookie position check + ICMP gate
             # ------------------------------------------------------------------
@@ -302,23 +382,33 @@ class BaseReader:
                     other_counter += np.int64(1)
 
             if icmp_flag:
+                _finish_timing_section()
                 continue
 
+            _start_timing_section('Common header and network metadata')
+            _start_common_header_subsection('ESS header extraction')
             # ------------------------------------------------------------------
             # 3. Common ESS header decode
             # ------------------------------------------------------------------
-            hdr = self.extract_common_ess_header(packet_data, index_ess)
+            (
+                fw_version,
+                instr_id,
+                ess_length,
+                pulse_t,
+                prev_pt,
+                data_start_idx,
+            ) = self.extract_common_ess_header(packet_data, index_ess)
 
+            _start_common_header_subsection('Firmware telemetry append')
             # Accumulate telemetry parameters dynamically on every valid packet step during decoding
-            self._fw_versions_raw.append(np.int64(hdr['fw_version']))
+            self._fw_versions_raw.append(fw_version)
+
+            _start_common_header_subsection('Network metadata processing')
             # For kafka this is just a simple pass - nothing happens
             self._process_network_layer(packet_data, index_ess, self._ip_tuples_raw)
+            _finish_common_header_subsection()
 
-            instr_id       = hdr['instr_id']
-            pulse_t        = hdr['pulse_time']
-            prev_pt        = hdr['prev_pulse_time']
-            ess_length     = hdr['ess_length']
-            data_start_idx = hdr['data_start_idx']
+            _start_timing_section('Instrument registry lookup')
             # ------------------------------------------------------------------
             # 4. Instrument registry lookup
             # ------------------------------------------------------------------
@@ -331,6 +421,7 @@ class BaseReader:
             else:
                 self.unknown_instr_ids.add(int(instr_id))
 
+            _start_timing_section('Payload checks and empty-packet handling')
             # ------------------------------------------------------------------
             # 6. Empty-packet gate — heartbeat only
             # ------------------------------------------------------------------
@@ -347,8 +438,10 @@ class BaseReader:
                         / float(max(1, self._counter_candidate_packets)), 1
                     ))
                     print('[' + format(percents, '01d') + '%]', end=' ')
+                _finish_timing_section()
                 continue
 
+            _start_timing_section('Payload validation and readout counting')
             # ------------------------------------------------------------------
             # 7. Byte alignment validation
             # ------------------------------------------------------------------
@@ -357,6 +450,7 @@ class BaseReader:
                 time.sleep(1)
                 _heartbeats_all_list.append(pulse_t)   # valid ESS header; record for all-HB
                 # Not appended to _heartbeats_data_list — malformed payload, no data written.
+                _finish_timing_section()
                 continue
 
             n_readouts = int(payload_bytes // single_readout_size)
@@ -383,6 +477,7 @@ class BaseReader:
             # is_ring_mode = (self.mon_conn == 'ring'  and ring == self.mon_ring)
             # is_bm_packet = is_lemo_mode or is_ring_mode 
 
+            _start_timing_section('Destination selection')
             # ------------------------------------------------------------------
             # 10. Select destination container and decoder
             # ------------------------------------------------------------------
@@ -443,12 +538,14 @@ class BaseReader:
                         / float(max(1, self._counter_candidate_packets)), 1
                     ))
                     print('[' + format(percents, '01d') + '%]', end=' ')
+                _finish_timing_section()
                 continue
 
             else:
                 # hw value present but not handled — unsupported type (e.g. CPIX).
                 raise SkipFileError(f"data format '{hw}' not supported")
 
+            _start_timing_section('Container write and decoding')
             # ------------------------------------------------------------------
             # 11. Slice the destination container write window
             # ------------------------------------------------------------------
@@ -483,6 +580,7 @@ class BaseReader:
             # ------------------------------------------------------------------
             dest_container.fill_count = int(stop)
 
+            _start_timing_section('Heartbeat and progress reporting')
             # ------------------------------------------------------------------
             # 14. Record heartbeat
             # ------------------------------------------------------------------
@@ -499,7 +597,36 @@ class BaseReader:
                 ))
                 print('[' + format(percents, '01d') + '%]', end=' ')
 
+            _finish_timing_section()
+
         # ---- end of scanner loop ------------------------------------------------
+
+        total_loop_time = sum(timing_totals.values())
+        print('\nPacket loop section timings:')
+        for section in timing_sections:
+            elapsed = timing_totals[section]
+            fraction = elapsed / total_loop_time if total_loop_time else 0.0
+            print(f'  {section:<42} {elapsed:8.3f} s  ({fraction:6.1%})')
+        common_header_time = timing_totals['Common header and network metadata']
+        print('  Common-header breakdown (ranked; % of section, % of loop):')
+        for subsection, elapsed in sorted(
+            common_header_timings.items(),
+            key=lambda item: item[1],
+            reverse=True,
+        ):
+            section_fraction = (
+                elapsed / common_header_time if common_header_time else 0.0
+            )
+            loop_fraction = elapsed / total_loop_time if total_loop_time else 0.0
+            print(
+                f'    {subsection:<36} {elapsed:8.3f} s  '
+                f'({section_fraction:6.1%}, {loop_fraction:6.1%})'
+            )
+        total_fraction = 1.0 if total_loop_time else 0.0
+        print(
+            f'  {"Total measured loop time":<42} '
+            f'{total_loop_time:8.3f} s  ({total_fraction:6.1%})'
+        )
 
         print('[100%]')
         
@@ -578,7 +705,7 @@ class BaseReader:
         self,
         packet_data: bytes,
         index_ess:   int,
-    ) -> dict:
+    ) -> tuple[int, int, int, int, int, int]:
         """
         Decode the ESS common header fields that flank the cookie, using
         only relative offsets from index_ess.
@@ -609,18 +736,18 @@ class BaseReader:
  
         Returns
         -------
-        dict with keys:
-            'fw_version'      : int  — firmware version byte
-            'instr_id'        : int  — instrument identifier byte
-            'ess_length'      : int  — ESS payload length in bytes
-            'pulse_time'      : int  — current pulse timestamp (ns, int64)
-            'prev_pulse_time' : int  — previous pulse timestamp (ns, int64)
-            'data_start_idx'  : int  — byte index at which readout payload begins
+        Values in order: fw_version, instr_id, ess_length, pulse_time,
+        prev_pulse_time, data_start_idx. All values are Python integers.
         """
-        # ---- firmware version → header size (updated on every packet) -------
-        fw_version = int.from_bytes(
-            packet_data[index_ess - 1 : index_ess], byteorder='little'
-        )
+        (
+            fw_version,
+            instr_id,
+            ess_length,
+            pulse_hi_sec,
+            pulse_lo_ticks,
+            prev_hi_sec,
+            prev_lo_ticks,
+        ) = struct.unpack_from('<B3xBHxxIIII', packet_data, index_ess - 1)
  
         # Always overwrite 
         if fw_version == 0:
@@ -630,46 +757,33 @@ class BaseReader:
  
         self._full_header_size = self._main_header_size + self._ess_header_size
  
-        # ---- instrument ID --------------------------------------------------
-        instr_id = np.int64(
-            int.from_bytes(packet_data[index_ess + 3 : index_ess + 4], byteorder='little')
-        )
- 
-        # ---- ESS payload length ---------------------------------------------
-        ess_length = np.int64(
-            int.from_bytes(packet_data[index_ess + 4 : index_ess + 6], byteorder='little')
-        )
- 
         # ---- pulse timestamps using high-precision integer arithmetic -------
         # HIGH words are in whole seconds -> convert straight to integer nanoseconds (x 1_000_000_000)
-        pulse_hi_sec = int.from_bytes(packet_data[index_ess + 8 : index_ess + 12], byteorder='little')
-        pulse_hi     = np.int64(pulse_hi_sec * 1_000_000_000)
+        # pulse_hi     = pulse_hi_sec * 1_000_000_000
+
+        # # LOW words are in clock ticks -> multiply by float scalar and round to integer immediately
+        # pulse_lo       = round(pulse_lo_ticks * self.ns_per_clock_tick)
  
-        prev_hi_sec  = int.from_bytes(packet_data[index_ess + 16 : index_ess + 20], byteorder='little')
-        prev_hi      = np.int64(prev_hi_sec * 1_000_000_000)
+        # prev_hi      = prev_hi_sec * 1_000_000_000
  
-        # LOW words are in clock ticks -> multiply by float scalar and round to integer immediately
-        pulse_lo_ticks = int.from_bytes(packet_data[index_ess + 12 : index_ess + 16], byteorder='little')
-        pulse_lo       = np.int64(round(pulse_lo_ticks * self.ns_per_clock_tick))
  
-        prev_lo_ticks  = int.from_bytes(packet_data[index_ess + 20 : index_ess + 24], byteorder='little')
-        prev_lo        = np.int64(round(prev_lo_ticks * self.ns_per_clock_tick))
+        # prev_lo        = round(prev_lo_ticks * self.ns_per_clock_tick)
  
         # Combine components cleanly using pure integer addition
-        pulse_time      = pulse_hi + pulse_lo
-        prev_pulse_time = prev_hi + prev_lo
+        pulse_time      = pulse_hi_sec * 1_000_000_000 + round(pulse_lo_ticks * self.ns_per_clock_tick)
+        prev_pulse_time = prev_hi_sec * 1_000_000_000 + round(prev_lo_ticks * self.ns_per_clock_tick)
  
         # ---- data payload start index ---------------------------------------
-        data_start_idx = np.int64(self._ess_header_size + (index_ess - 2))
+        data_start_idx = self._ess_header_size + (index_ess - 2)
  
-        return {
-            'fw_version'      : int(fw_version),
-            'instr_id'        : instr_id,
-            'ess_length'      : ess_length,
-            'pulse_time'      : pulse_time,
-            'prev_pulse_time' : prev_pulse_time,
-            'data_start_idx'  : data_start_idx,
-        }
+        return (
+            fw_version,
+            instr_id,
+            ess_length,
+            pulse_time,
+            prev_pulse_time,
+            data_start_idx,
+        )
  
     def _check_time_src(self, time_source_byte: int) -> None:
         """
@@ -950,6 +1064,114 @@ class PcapngFileReader(BaseReader):
             self._ess_header_size = 32
 
         self._full_header_size = self._main_header_size + self._ess_header_size
+
+    def _iter_pcapng_blocks(self):
+        """Yield packet data/length for packet blocks and (None, None) otherwise."""
+        with open(self.file_path, 'rb') as stream:
+            endianness = None
+            snap_lengths = []
+
+            while True:
+                block_header = stream.read(8)
+                if not block_header:
+                    return
+                if len(block_header) != 8:
+                    raise EOFError('truncated pcapng block header')
+
+                if block_header[:4] == b'\x0a\x0d\x0d\x0a':
+                    byte_order_magic = stream.read(4)
+                    if byte_order_magic == b'\x4d\x3c\x2b\x1a':
+                        endianness = '<'
+                    elif byte_order_magic == b'\x1a\x2b\x3c\x4d':
+                        endianness = '>'
+                    else:
+                        raise ValueError(
+                            f'invalid pcapng byte-order magic {byte_order_magic!r}'
+                        )
+
+                    block_length = struct.unpack_from(
+                        endianness + 'I', block_header, 4
+                    )[0]
+                    if block_length < 28 or block_length % 4:
+                        raise ValueError(
+                            f'invalid pcapng section-header length {block_length}'
+                        )
+                    section_data = stream.read(block_length - 16)
+                    block_trailer = stream.read(4)
+                    if (
+                        len(section_data) != block_length - 16
+                        or len(block_trailer) != 4
+                    ):
+                        raise EOFError('truncated pcapng section-header block')
+                    if struct.unpack(endianness + 'I', block_trailer)[0] != block_length:
+                        raise ValueError(
+                            'pcapng section-header block length trailer mismatch'
+                        )
+
+                    snap_lengths = []
+                    yield None, None
+                    continue
+
+                if endianness is None:
+                    raise ValueError('pcapng file does not start with a section header')
+
+                block_type, block_length = struct.unpack(
+                    endianness + 'II', block_header
+                )
+                if block_length < 12 or block_length % 4:
+                    raise ValueError(f'invalid pcapng block length {block_length}')
+
+                block_data = stream.read(block_length - 12)
+                block_trailer = stream.read(4)
+                if len(block_data) != block_length - 12 or len(block_trailer) != 4:
+                    raise EOFError('truncated pcapng block')
+                if struct.unpack(endianness + 'I', block_trailer)[0] != block_length:
+                    raise ValueError('pcapng block length trailer mismatch')
+
+                if block_type == 1:
+                    if len(block_data) < 8:
+                        raise ValueError('truncated pcapng interface-description block')
+                    snap_lengths.append(
+                        struct.unpack_from(endianness + 'I', block_data, 4)[0]
+                    )
+                    yield None, None
+                elif block_type in (2, 6):
+                    if len(block_data) < 20:
+                        raise ValueError('truncated pcapng packet block header')
+                    captured_length, packet_length = struct.unpack_from(
+                        endianness + 'II', block_data, 12
+                    )
+                    padded_length = (captured_length + 3) & ~3
+                    if padded_length > len(block_data) - 20:
+                        raise ValueError(
+                            'captured packet length exceeds pcapng block payload'
+                        )
+                    packet_data = block_data[20:20 + captured_length]
+                    yield packet_data, packet_length or captured_length
+                elif block_type == 3:
+                    if len(block_data) < 4:
+                        raise ValueError('truncated pcapng simple-packet block')
+                    if not snap_lengths:
+                        raise ValueError(
+                            'pcapng simple-packet block has no preceding interface'
+                        )
+                    packet_length = struct.unpack_from(
+                        endianness + 'I', block_data, 0
+                    )[0]
+                    snap_length = snap_lengths[0]
+                    captured_length = (
+                        min(snap_length, packet_length)
+                        if snap_length else packet_length
+                    )
+                    padded_length = (captured_length + 3) & ~3
+                    if padded_length > len(block_data) - 4:
+                        raise ValueError(
+                            'captured packet length exceeds pcapng block payload'
+                        )
+                    packet_data = block_data[4:4 + captured_length]
+                    yield packet_data, packet_length
+                else:
+                    yield None, None
     
     # ------------------------------------------------------------------
     # Private: scan pass
@@ -996,9 +1218,6 @@ class PcapngFileReader(BaseReader):
 
         print('allocating memory...', end='')
 
-        ff      = open(self.file_path, 'rb')
-        scanner = pg.FileScanner(ff)
-
         packet_sizes        = []
         header_resolved     = False
         max_ess_for_quick   = 1
@@ -1009,16 +1228,13 @@ class PcapngFileReader(BaseReader):
         self._scan_last_index_ess   = None
 
         try:
-            for block in scanner:
+            for packet_data, packet_size in self._iter_pcapng_blocks():
 
                 self._counter_packets += 1
                 if self._counter_packets == 4 or self._counter_packets % 5000 == 0:
                     print('.', end='')
 
-                try:
-                    packet_size = block.packet_len
-                    packet_data = block.packet_data
-                except Exception:
+                if packet_data is None:
                     self._dprint(
                         f'--> other packet found No. '
                         f'{self._counter_packets - self._counter_candidate_packets}'
@@ -1051,8 +1267,6 @@ class PcapngFileReader(BaseReader):
             raise SkipFileError(
                 f"{e} (probably file is still being written to / not closed)"
             ) from e
-
-        ff.close()
 
         if self.pcap_loading_method == 'allocate':
             sizes_arr      = np.array(packet_sizes, dtype='int64')
@@ -1121,16 +1335,15 @@ class PcapngFileReader(BaseReader):
                           by _print_ip_report() after the scan loop.
         """
         try:
-            # ---- IPv4 source and destination ------------------------------------
-            src_ip = str(ipaddress.IPv4Address(packet_data[index_ess - 18 : index_ess - 14]))
-            dst_ip = str(ipaddress.IPv4Address(packet_data[index_ess - 14 : index_ess - 10]))
-    
-            # ---- UDP ports ------------------------------------------------------
-            src_port = np.int64(int.from_bytes(packet_data[index_ess - 10 : index_ess - 8], byteorder='big'))
-            dst_port = np.int64(int.from_bytes(packet_data[index_ess - 8  : index_ess - 6], byteorder='big'))
-    
-            # ---- accumulate for post-scan unique-connection report --------------
-            ip_accumulator.append((src_ip, int(src_port), dst_ip, int(dst_port)))
+            (
+                src_a, src_b, src_c, src_d,
+                dst_a, dst_b, dst_c, dst_d,
+                src_port, dst_port,
+            ) = struct.unpack_from('!4B4BHH', packet_data, index_ess - 18)
+
+            src_ip = f'{src_a}.{src_b}.{src_c}.{src_d}'
+            dst_ip = f'{dst_a}.{dst_b}.{dst_c}.{dst_d}'
+            ip_accumulator.append((src_ip, src_port, dst_ip, dst_port))
         except Exception:
             pass
  
@@ -1164,25 +1377,11 @@ class PcapngFileReader(BaseReader):
     
     def _fetch_packets(self):
         """
-        Generator: opens the pcapng file and yields (packet_data, packet_length)
-        for every block. Handles network layer IP extraction as a side effect.
-        Consumed by BaseReader._read_packets().
+        Yield packet payloads and original lengths from pcapng packet blocks.
         """
-        ff      = open(self.file_path, 'rb')
-        scanner = pg.FileScanner(ff)
-
-        try:
-            for block in scanner:
-                try:
-                    packet_length = np.int64(block.packet_len)
-                    packet_data   = block.packet_data
-                except Exception:
-                    self._dprint('--> other packet found')
-                    continue
-                
+        for packet_data, packet_length in self._iter_pcapng_blocks():
+            if packet_data is not None:
                 yield packet_data, packet_length
-        finally:
-            ff.close()
 
     def _run_warnings_and_checks(self) -> None:
         """
