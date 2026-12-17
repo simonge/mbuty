@@ -12,6 +12,8 @@ High-Performance Master Ingestion Orchestrator for ESS Neutron Detectors.
 import os
 # os.environ["QT_API"] = "pyside6"
 import sys
+from contextlib import contextmanager
+from time import perf_counter
 import numpy as np
 import json
 from pathlib import Path
@@ -47,6 +49,8 @@ class MBUTYOrchestrator():
     def __init__(self, parameters, plottingOnOff: str = 'on', main_thread_queue = None):
         self.main_thread_queue = main_thread_queue
         self.plottingOnOff     = plottingOnOff
+        self._component_timings = defaultdict(float)
+        self._run_started = perf_counter()
         # NOTE: plot split out of exectute for run gui 
  
         self.parameters = parameters
@@ -58,51 +62,84 @@ class MBUTYOrchestrator():
         print('----------------------------------------------------------------------')
         plt.close('all')
         
-        ### check version ###
-        checks.checkPythonVersion()
-        
-        self.parameters.validate()
-        self.parameters.set_acqMode()
-        
-        config_path = Path(os.path.join(
-            self.parameters.fileManagement.configFilePath,
-            self.parameters.fileManagement.configFileName
-            ))
-        
-        if config_path.suffix.lower() != ".json":
-            config_path = Path(f"{config_path}.json")
-        
-        try:
-            with open(config_path, 'r') as f:
-                self.config = json.load(f)
-        except FileNotFoundError:
+        with self._measure_component('Configuration load and validation'):
+            checks.checkPythonVersion()
+
+            self.parameters.validate()
+            self.parameters.set_acqMode()
+
+            config_path = Path(os.path.join(
+                self.parameters.fileManagement.configFilePath,
+                self.parameters.fileManagement.configFileName
+                ))
+
+            if config_path.suffix.lower() != ".json":
+                config_path = Path(f"{config_path}.json")
+
+            try:
+                with open(config_path, 'r') as f:
+                    self.config = json.load(f)
+            except FileNotFoundError:
                 print(f"{ERR}Error: Configuration file not found at '{config_path}'{RESET}")
                 sys.exit()
-                
-        validate_config(self.config)
+
+            validate_config(self.config)
         
         self.detector_pipeline = None
         self.bm_pipeline       = None
         self.skipped_files     = []   # (filename, reason) for files skipped due to validation errors
         
-        ###############################################################################
-        if self.parameters.acqMode  == 'pcap-local-overwrite'  or self.parameters.acqMode  == 'pcap-local':
-            from lib.terminal import dumpToPcapng
-            _ , file_name = dumpToPcapng(self.parameters.dumpSettings.interface,
-                                         self.parameters.fileManagement.filePath,
-                                         self.parameters.dumpSettings.fileName,
-                                         self.parameters.dumpSettings.typeOfCapture,
-                                         self.parameters.dumpSettings.quantity,
-                                         1, 0, 
-                                         self.parameters.fileManagement.pathToTshark,
-                                         self.parameters.dumpSettings.fileNameOnly)
-            self.parameters.fileManagement.fileName = [file_name]
-         
-        # sync the data folder from remote computer to local folder 
-        elif not self.plottingOnOff == 'gui' and self.parameters.acqMode == 'pcap-sync':
-            from lib.terminal import syncData
-            syncData(self.parameters.fileManagement.sourcePath, self.parameters.fileManagement.destPath)   
-        
+        with self._measure_component('Capture acquisition and synchronization'):
+            if self.parameters.acqMode == 'pcap-local-overwrite' or self.parameters.acqMode == 'pcap-local':
+                from lib.terminal import dumpToPcapng
+                _, file_name = dumpToPcapng(
+                    self.parameters.dumpSettings.interface,
+                    self.parameters.fileManagement.filePath,
+                    self.parameters.dumpSettings.fileName,
+                    self.parameters.dumpSettings.typeOfCapture,
+                    self.parameters.dumpSettings.quantity,
+                    1, 0,
+                    self.parameters.fileManagement.pathToTshark,
+                    self.parameters.dumpSettings.fileNameOnly
+                )
+                self.parameters.fileManagement.fileName = [file_name]
+
+            # sync the data folder from remote computer to local folder
+            elif not self.plottingOnOff == 'gui' and self.parameters.acqMode == 'pcap-sync':
+                from lib.terminal import syncData
+                syncData(
+                    self.parameters.fileManagement.sourcePath,
+                    self.parameters.fileManagement.destPath
+                )
+
+    @contextmanager
+    def _measure_component(self, name):
+        started = perf_counter()
+        try:
+            yield
+        finally:
+            self._component_timings[name] += perf_counter() - started
+
+    def _report_component_timings(self) -> None:
+        total_wall_time = perf_counter() - self._run_started
+        if total_wall_time <= 0:
+            return
+
+        timings = dict(self._component_timings)
+        measured_total = sum(timings.values())
+        unmeasured = max(0.0, total_wall_time - measured_total)
+        if unmeasured > 0:
+            timings['Other / orchestration overhead'] = unmeasured
+
+        print('\nMain-run component timings (full wall time):')
+        for name, duration in sorted(
+            timings.items(), key=lambda item: item[1], reverse=True
+        ):
+            print(f'  {name:<43} {duration:8.3f} s  ({duration / total_wall_time:6.1%})')
+        print(
+            f'  {"Total main-run wall time":<43} '
+            f'{total_wall_time:8.3f} s  (100.0%)'
+        )
  
     def run_pipeline(self) -> None:
         """
@@ -112,21 +149,29 @@ class MBUTYOrchestrator():
         try:
             # 1. Pipeline Data Ingestion Pass (Network Stream vs Disk Storage)
             if self.parameters.acqMode == 'kafka':
-                checks.checkPackageKafka()
-                from lib.kafka_reader import KafkaReader
+                with self._measure_component('Kafka dependency check'):
+                    checks.checkPackageKafka()
+
+                with self._measure_component('Kafka reader import'):
+                    from lib.kafka_reader import KafkaReader
                 
                 reader = KafkaReader(
                     parameters = self.parameters,
                     config     = self.config,  
                     testing    = False
                 )
-                reader.run()
+                with self._measure_component('Kafka ingestion and processing'):
+                    reader.run()
             else:
-                checks.checkPackagePcap()
-                from lib.reader import PcapngFileReader
+                with self._measure_component('PCAP dependency check'):
+                    checks.checkPackagePcap()
+
+                with self._measure_component('PCAP reader import'):
+                    from lib.reader import PcapngFileReader
                 
-                file_resolver = fileDialogue(self.parameters)
-                file_resolver.openFile()
+                with self._measure_component('File selection and resolution'):
+                    file_resolver = fileDialogue(self.parameters)
+                    file_resolver.openFile()
  
                 if not file_resolver.fileName:
                     print(f'{ERR}Pipeline Aborted: No valid target files found.{RESET}')
@@ -134,17 +179,18 @@ class MBUTYOrchestrator():
                 
                 # convert pcap into pcangg if needed 
                 converted_filenames = []
-                for fname in file_resolver.fileName:
-                    full_in_path = os.path.join(file_resolver.filePath, fname)
-                    if fname.endswith('.pcap'):
-                        full_out_path = pcapConverter(full_in_path, pathToTshark=parameters.fileManagement.pathToTshark)
-                        # Keep relative filename if file_resolver.filePath is used as base dir
-                        if os.path.dirname(full_out_path) == file_resolver.filePath:
-                            converted_filenames.append(os.path.basename(full_out_path))
+                with self._measure_component('PCAP format conversion'):
+                    for fname in file_resolver.fileName:
+                        full_in_path = os.path.join(file_resolver.filePath, fname)
+                        if fname.endswith('.pcap'):
+                            full_out_path = pcapConverter(full_in_path, pathToTshark=parameters.fileManagement.pathToTshark)
+                            # Keep relative filename if file_resolver.filePath is used as base dir
+                            if os.path.dirname(full_out_path) == file_resolver.filePath:
+                                converted_filenames.append(os.path.basename(full_out_path))
+                            else:
+                                converted_filenames.append(full_out_path)
                         else:
-                            converted_filenames.append(full_out_path)
-                    else:
-                        converted_filenames.append(fname)
+                            converted_filenames.append(fname)
 
                 file_resolver.fileName = converted_filenames
                 
@@ -165,6 +211,8 @@ class MBUTYOrchestrator():
         except Exception as e:
             print(f"\n{ERR}Execution aborted: {e}{RESET}")
             sys.exit(1)
+        finally:
+            self._report_component_timings()
  
     def _process_combined_files(self, file_resolver, reader_class):
         container_lists = defaultdict(list)
@@ -174,14 +222,14 @@ class MBUTYOrchestrator():
             print(f'{INFO}\nProcessing file [{idx + 1}/{len(file_resolver.fileName)}]: {filename}{RESET}')
             full_file_path = os.path.join(file_resolver.filePath, filename)
 
-            reader = reader_class(
-                file_path=full_file_path,
-                parameters=self.parameters,
-                config=self.config
-            )
-
             try:
-                readout_containers = reader.run()
+                with self._measure_component('Per-file ingestion and decoding'):
+                    reader = reader_class(
+                        file_path=full_file_path,
+                        parameters=self.parameters,
+                        config=self.config
+                    )
+                    readout_containers = reader.run()
             except SkipFileError as e:
                 print(f'{ERR}ERROR: {e} ... Skipping file {filename}{RESET}')
                 self.skipped_files.append((filename, str(e)))
@@ -197,10 +245,11 @@ class MBUTYOrchestrator():
             return
 
         # Merge all containers
-        merged = {
-            name: containers[0] if len(containers) == 1 else type(containers[0]).merge(containers)
-            for name, containers in container_lists.items()
-        }
+        with self._measure_component('Container merge'):
+            merged = {
+                name: containers[0] if len(containers) == 1 else type(containers[0]).merge(containers)
+                for name, containers in container_lists.items()
+            }
 
         reader = SimpleNamespace(**merged)
         self._process_and_save_containers(reader, file_name=processed_files)
@@ -210,14 +259,14 @@ class MBUTYOrchestrator():
             print(f'{INFO}\nProcessing file [{idx + 1}/{len(file_resolver.fileName)}]: {filename}{RESET}')
             full_file_path = os.path.join(file_resolver.filePath, filename)
 
-            reader_obj = reader_class(
-                file_path=full_file_path,
-                parameters=self.parameters,
-                config=self.config
-            )
-
             try:
-                readout_containers = reader_obj.run()
+                with self._measure_component('Per-file ingestion and decoding'):
+                    reader_obj = reader_class(
+                        file_path=full_file_path,
+                        parameters=self.parameters,
+                        config=self.config
+                    )
+                    readout_containers = reader_obj.run()
             except SkipFileError as e:
                 print(f'{ERR}ERROR: {e} ... Skipping file {filename}{RESET}')
                 self.skipped_files.append((filename, str(e)))
@@ -249,21 +298,28 @@ class MBUTYOrchestrator():
             file_name: if provided, use for per-file reduced output naming;
                        if None, use all original filenames (combined mode)
         """
-        from lib.save_reduced_file import saveReducedDataToHDF, prepareReducedFileBaseName
+        with self._measure_component('Reduced-file module import'):
+            from lib.save_reduced_file import saveReducedDataToHDF, prepareReducedFileBaseName
         
-        self.parameters.validateDependencies()
-        
-        # 2. Detector Pipeline Track Instantiation & Execution Pass via Factory
-        self.detector_pipeline = build_detector_pipeline(self.config, reader, self.parameters)
+        with self._measure_component('Analysis configuration and detector setup'):
+            self.parameters.validateDependencies()
+
+            # 2. Detector Pipeline Track Instantiation & Execution Pass via Factory
+            self.detector_pipeline = build_detector_pipeline(self.config, reader, self.parameters)
+
         if self.detector_pipeline:
             if not self.parameters.plotting.bareReadoutsCalculation:
-                self.detector_pipeline.analyze()
+                with self._measure_component('Detector analysis'):
+                    self.detector_pipeline.analyze()
                 
         # 3. Conditionally Dispatch Beam Monitor Tracking Stream
-        self.bm_pipeline = build_bm_pipeline(self.config, reader, self.parameters)
+        with self._measure_component('Beam-monitor pipeline setup'):
+            self.bm_pipeline = build_bm_pipeline(self.config, reader, self.parameters)
+
         if self.bm_pipeline and self.parameters.MONitor.MONOnOff:
             if not self.parameters.plotting.bareReadoutsCalculation:
-                self.bm_pipeline.analyze()
+                with self._measure_component('Beam-monitor analysis'):
+                    self.bm_pipeline.analyze()
         
         # Plot ONLY in combined mode (plottingOnOff='on' + combineFiles=True)
         # Per-file mode automatically skips plotting to avoid blocking
@@ -282,19 +338,20 @@ class MBUTYOrchestrator():
                 reduced_name = prepareReducedFileBaseName(self.parameters.fileManagement.fileName)
        
 
-            saveReducedDataToHDF(
-                parameters=self.parameters,
-                events=self.detector_pipeline.events_container if self.detector_pipeline else None,
-                eventsMON=self.bm_pipeline.events_container if self.bm_pipeline else None,
-                readouts=self.detector_pipeline.readouts_container if self.detector_pipeline else None,
-                readoutsMON=self.bm_pipeline.readouts_container if self.bm_pipeline else None,
-                hits=self.detector_pipeline.hits_container if self.detector_pipeline else None,
-                include_events=self.parameters.fileManagement.saveEventsONOFF,
-                include_readouts=self.parameters.fileManagement.saveReadoutsONOFF,
-                include_hits=self.parameters.fileManagement.saveHitsONOFF,
-                saveReducedPath=self.parameters.fileManagement.saveReducedPath,
-                fileName=reduced_name
-            )
+            with self._measure_component('Reduced HDF5 save'):
+                saveReducedDataToHDF(
+                    parameters=self.parameters,
+                    events=self.detector_pipeline.events_container if self.detector_pipeline else None,
+                    eventsMON=self.bm_pipeline.events_container if self.bm_pipeline else None,
+                    readouts=self.detector_pipeline.readouts_container if self.detector_pipeline else None,
+                    readoutsMON=self.bm_pipeline.readouts_container if self.bm_pipeline else None,
+                    hits=self.detector_pipeline.hits_container if self.detector_pipeline else None,
+                    include_events=self.parameters.fileManagement.saveEventsONOFF,
+                    include_readouts=self.parameters.fileManagement.saveReadoutsONOFF,
+                    include_hits=self.parameters.fileManagement.saveHitsONOFF,
+                    saveReducedPath=self.parameters.fileManagement.saveReducedPath,
+                    fileName=reduced_name
+                )
             
         # Store references for access in main scope (combined mode only)
         if self.parameters.fileManagement.combineFiles:
@@ -328,13 +385,17 @@ class MBUTYOrchestrator():
                 dashboard_shown = True
             except Exception as e:
                 print(f"{WARN}Dashboard failed ({e}) -- falling back to standard plotting.{RESET}")
-                self.detector_pipeline.plot()
+                with self._measure_component('Detector plot generation'):
+                    self.detector_pipeline.plot()
                 if self.bm_pipeline and self.parameters.MONitor.MONOnOff:
-                    self.bm_pipeline.plot()
+                    with self._measure_component('Beam-monitor plot generation'):
+                        self.bm_pipeline.plot()
         else:
-            self.detector_pipeline.plot()
+            with self._measure_component('Detector plot generation'):
+                self.detector_pipeline.plot()
             if self.bm_pipeline and self.parameters.MONitor.MONOnOff:
-                self.bm_pipeline.plot()
+                with self._measure_component('Beam-monitor plot generation'):
+                    self.bm_pipeline.plot()
  
         if not dashboard_shown and (self.detector_pipeline or (self.bm_pipeline and self.parameters.MONitor.MONOnOff)): 
             plt.draw() 
@@ -470,7 +531,9 @@ if __name__ == '__main__':
 
     ### folder and file to open (file can be a list of files)
 
-    parameters.fileManagement.fileName = ['ESSmask2023.pcapng']
+    # parameters.fileManagement.fileName = ['ESSmask2023.pcapng']
+    
+    parameters.fileManagement.fileName = ['MG_box1data.pcapng']
     
     # parameters.fileManagement.fileName = ['MG_box1data.pcapng']
     

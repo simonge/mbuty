@@ -13,6 +13,7 @@ import os
 import sys
 import time
 import struct
+import pcapy
  
 import numpy as np
 
@@ -1065,113 +1066,17 @@ class PcapngFileReader(BaseReader):
 
         self._full_header_size = self._main_header_size + self._ess_header_size
 
-    def _iter_pcapng_blocks(self):
-        """Yield packet data/length for packet blocks and (None, None) otherwise."""
-        with open(self.file_path, 'rb') as stream:
-            endianness = None
-            snap_lengths = []
-
+    def _iter_capture_packets(self):
+        """Yield raw packet bytes and original lengths from the capture file."""
+        capture = pcapy.open_offline(self.file_path)
+        try:
             while True:
-                block_header = stream.read(8)
-                if not block_header:
+                header, packet_data = capture.next()
+                if header is None:
                     return
-                if len(block_header) != 8:
-                    raise EOFError('truncated pcapng block header')
-
-                if block_header[:4] == b'\x0a\x0d\x0d\x0a':
-                    byte_order_magic = stream.read(4)
-                    if byte_order_magic == b'\x4d\x3c\x2b\x1a':
-                        endianness = '<'
-                    elif byte_order_magic == b'\x1a\x2b\x3c\x4d':
-                        endianness = '>'
-                    else:
-                        raise ValueError(
-                            f'invalid pcapng byte-order magic {byte_order_magic!r}'
-                        )
-
-                    block_length = struct.unpack_from(
-                        endianness + 'I', block_header, 4
-                    )[0]
-                    if block_length < 28 or block_length % 4:
-                        raise ValueError(
-                            f'invalid pcapng section-header length {block_length}'
-                        )
-                    section_data = stream.read(block_length - 16)
-                    block_trailer = stream.read(4)
-                    if (
-                        len(section_data) != block_length - 16
-                        or len(block_trailer) != 4
-                    ):
-                        raise EOFError('truncated pcapng section-header block')
-                    if struct.unpack(endianness + 'I', block_trailer)[0] != block_length:
-                        raise ValueError(
-                            'pcapng section-header block length trailer mismatch'
-                        )
-
-                    snap_lengths = []
-                    yield None, None
-                    continue
-
-                if endianness is None:
-                    raise ValueError('pcapng file does not start with a section header')
-
-                block_type, block_length = struct.unpack(
-                    endianness + 'II', block_header
-                )
-                if block_length < 12 or block_length % 4:
-                    raise ValueError(f'invalid pcapng block length {block_length}')
-
-                block_data = stream.read(block_length - 12)
-                block_trailer = stream.read(4)
-                if len(block_data) != block_length - 12 or len(block_trailer) != 4:
-                    raise EOFError('truncated pcapng block')
-                if struct.unpack(endianness + 'I', block_trailer)[0] != block_length:
-                    raise ValueError('pcapng block length trailer mismatch')
-
-                if block_type == 1:
-                    if len(block_data) < 8:
-                        raise ValueError('truncated pcapng interface-description block')
-                    snap_lengths.append(
-                        struct.unpack_from(endianness + 'I', block_data, 4)[0]
-                    )
-                    yield None, None
-                elif block_type in (2, 6):
-                    if len(block_data) < 20:
-                        raise ValueError('truncated pcapng packet block header')
-                    captured_length, packet_length = struct.unpack_from(
-                        endianness + 'II', block_data, 12
-                    )
-                    padded_length = (captured_length + 3) & ~3
-                    if padded_length > len(block_data) - 20:
-                        raise ValueError(
-                            'captured packet length exceeds pcapng block payload'
-                        )
-                    packet_data = block_data[20:20 + captured_length]
-                    yield packet_data, packet_length or captured_length
-                elif block_type == 3:
-                    if len(block_data) < 4:
-                        raise ValueError('truncated pcapng simple-packet block')
-                    if not snap_lengths:
-                        raise ValueError(
-                            'pcapng simple-packet block has no preceding interface'
-                        )
-                    packet_length = struct.unpack_from(
-                        endianness + 'I', block_data, 0
-                    )[0]
-                    snap_length = snap_lengths[0]
-                    captured_length = (
-                        min(snap_length, packet_length)
-                        if snap_length else packet_length
-                    )
-                    padded_length = (captured_length + 3) & ~3
-                    if padded_length > len(block_data) - 4:
-                        raise ValueError(
-                            'captured packet length exceeds pcapng block payload'
-                        )
-                    packet_data = block_data[4:4 + captured_length]
-                    yield packet_data, packet_length
-                else:
-                    yield None, None
+                yield packet_data, header.getlen()
+        finally:
+            capture.close()
     
     # ------------------------------------------------------------------
     # Private: scan pass
@@ -1191,7 +1096,7 @@ class PcapngFileReader(BaseReader):
 
         'allocate' mode
         ---------------
-        Iterates all blocks. For each ESS packet, computes exact readout count:
+        Iterates all packets. For each ESS packet, computes exact readout count:
             n = (packet_size - _full_header_size) / _single_readout_size
         Sums these across all packets for an exact prealloc_length.
 
@@ -1228,19 +1133,12 @@ class PcapngFileReader(BaseReader):
         self._scan_last_index_ess   = None
 
         try:
-            for packet_data, packet_size in self._iter_pcapng_blocks():
+            for packet_data, packet_size in self._iter_capture_packets():
 
                 self._counter_packets += 1
                 if self._counter_packets == 4 or self._counter_packets % 5000 == 0:
                     print('.', end='')
 
-                if packet_data is None:
-                    self._dprint(
-                        f'--> other packet found No. '
-                        f'{self._counter_packets - self._counter_candidate_packets}'
-                    )
-                    continue
-                
                 self._counter_candidate_packets += 1
                 index_ess = self.locate_ess_cookie(packet_data)
                 if index_ess == -1:
@@ -1377,11 +1275,9 @@ class PcapngFileReader(BaseReader):
     
     def _fetch_packets(self):
         """
-        Yield packet payloads and original lengths from pcapng packet blocks.
+        Yield packet payloads and original lengths from the capture file.
         """
-        for packet_data, packet_length in self._iter_pcapng_blocks():
-            if packet_data is not None:
-                yield packet_data, packet_length
+        yield from self._iter_capture_packets()
 
     def _run_warnings_and_checks(self) -> None:
         """

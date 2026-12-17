@@ -24,22 +24,23 @@ def checkPythonVersion():
 ###############################################################################
 # Checks for installed packages
 ###############################################################################
-def _getInstalledPackages():
-    installed = {dist.name for dist in importlib.metadata.distributions()}
-    return {name.lower().replace('_', '-') for name in installed}
+def _getMissingPackages(required):
+    missing = set()
+    for package in required:
+        try:
+            importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            missing.add(package)
+    return missing
 
 
 def checkPackagePcap():
 
-    normalizedInstalled = _getInstalledPackages()
-
-    required = {'python-pcapng'}
-    normalizedRequired = {name.lower().replace('_', '-') for name in required}
-
-    missing = normalizedRequired - normalizedInstalled
+    required = {'pcapy-ng', 'python-pcapng'}
+    missing = _getMissingPackages(required)
 
     if missing:
-        print('\n \033[1;31mpython-pcapng package missing, install with command: pip install python-pcapng\033[1;37m\n')
+        print('\n \033[1;31mPCAP packages missing, install with command: pip install pcapy-ng python-pcapng\033[1;37m\n')
         print(' ---> Exiting ... \n')
         print('------------------------------------------------------------- \n')
         time.sleep(2)
@@ -50,12 +51,8 @@ def checkPackagePcap():
 
 def checkPackageKafka():
 
-    normalizedInstalled = _getInstalledPackages()
-
     required = {'flatbuffers', 'configargparse', 'confluent-kafka'}
-    normalizedRequired = {name.lower().replace('_', '-') for name in required}
-
-    missing = normalizedRequired - normalizedInstalled
+    missing = _getMissingPackages(required)
 
     if missing:
         for pkg in missing:
